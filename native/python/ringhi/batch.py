@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 import copy, threading, time, uuid
-from . import storage, ports, esp, modem, production, __version__
+from . import storage, ports, esp, modem, production, power, __version__
 from .storage import Cancel, Cancelled, atomic, save_json, csv_bytes, now
 from .network import wait_network
 from .product import SIM_ESIM, PRODUCTS, validate
@@ -134,21 +134,30 @@ class Batch:
         self.thread = None
 
     def start(self):
+        if self.scanner is ports.scan:
+            power.ensure_usb_power_ready_async()
         self.thread = threading.Thread(
             target=self._scan_loop, name="RingHi-scan", daemon=True
         )
         self.thread.start()
 
     def _scan_loop(self):
-        while not self.stop_event.is_set():
-            try:
-                self.refresh_ports()
-                self.save()
-            except Exception as e:
-                with self.lock:
-                    self.error = "扫描或 CSV 保存失败：" + str(e)
-                    self.accepting = False
-            self.stop_event.wait(0.7)
+        guard = power.SleepGuard() if self.scanner is ports.scan else None
+        if guard is not None:
+            guard.acquire()
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    self.refresh_ports()
+                    self.save()
+                except Exception as e:
+                    with self.lock:
+                        self.error = "扫描或 CSV 保存失败：" + str(e)
+                        self.accepting = False
+                self.stop_event.wait(0.7)
+        finally:
+            if guard is not None:
+                guard.release()
 
     def refresh_ports(self):
         # Serialize scans so an older periodic snapshot cannot overwrite the
