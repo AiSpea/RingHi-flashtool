@@ -153,7 +153,7 @@ def recovery(tmp_path,monkeypatch):
     updates=[]
     ledger=dict(uid=prior['uid'],session=prior['backup'],stage='complete',project_id=188)
     storage.save_json(tmp_path/'activation'/(prior['uid']+'.json'),ledger)
-    monkeypatch.setattr(modem,'original_backups',lambda *a:{'factory':b'ORIG'})
+    monkeypatch.setattr(modem,'original_backups',lambda *a,**k:{'factory':b'ORIG'})
     ap=NS(name='ap',target='ap',kind='CODE',backup=0,size=4)
     factory=NS(name='factory',target='factory',kind='CODE',backup=1,capacity=4)
     mbl=NS(name='mbl',target='mbl',kind='CODE',backup=0,size=4)
@@ -420,7 +420,7 @@ def test_stuck_download_boot_timeout_records_trace_and_power_cycle_hint(recovery
     prior,board,cfg,account,updates=recovery
     def resolve(mode):
         raise ports.NotReady('需要 runtime 端口，当前同芯片端口：COM31/download')
-    with pytest.raises(OSError,match='启动核验超时.*断电拔插.*COM31/download'):
+    with pytest.raises(OSError,match='启动核验超时.*拔掉 USB 断电.*COM31/download'):
         modem.finish_verification(board,prior,resolve,flow='resume-verify')
     assert any(u.get('mlBootTrace')=='download' for u in updates)
 
