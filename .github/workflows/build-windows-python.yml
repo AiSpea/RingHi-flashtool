@@ -38,7 +38,8 @@ jobs:
 
       - name: Run packaged engine self-test
         run: |
-          & native/python/dist/RingHi/RingHi.exe --engine-test native/python/test-results/ci-engine.json
+          $p = Start-Process -FilePath "native/python/dist/RingHi/RingHi.exe" -ArgumentList @("--engine-test", "native/python/test-results/ci-engine.json") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Packaged engine self-test failed with exit code $($p.ExitCode)" }
           Get-Content native/python/test-results/ci-engine.json
 
       - name: Build Windows Inno Setup installer and ZIP
