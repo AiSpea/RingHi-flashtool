@@ -103,6 +103,86 @@ def check_uid(expected, found):
         raise OSError("实际芯片 UID 与原备份不匹配，未写入 Flash")
 
 
+def _boot_observation(text):
+    if "/download" in text:
+        return "download"
+    if "当前同芯片端口：无" in text:
+        return "absent"
+    if "NotReady" in text:
+        return "other-port"
+    if "ClearCommError" in text:
+        return "ClearCommError"
+    if "PortOpenTimeout" in text:
+        return "open-timeout"
+    return None
+
+
+def _boot_status(board, trace, base_status):
+    def emit(text):
+        obs = _boot_observation(text)
+        if obs and (not trace or trace[-1] != obs):
+            trace.append(obs)
+            board.update(mlBootTrace=" -> ".join(trace))
+        base_status(text)
+
+    return emit
+
+
+def _allowed_existing_ledger(ledger, recovery, backup, project):
+    if not ledger or ledger.get("stage") == "complete":
+        return True
+    return (
+        recovery
+        and retryable_activation(ledger)
+        and ledger.get("session") == str(backup)
+        and ledger.get("project_id") == project
+    )
+
+
+def _write_progress(pkg, progress, prefix=""):
+    done = {}
+    weights = {e.name: e.size for e in pkg.loaders}
+    for e in pkg.protected:
+        weights["备份 " + e.name] = e.capacity
+        weights["写入 " + e.target] = e.capacity
+    for e in pkg.writes:
+        weights["写入 " + e.target] = e.size
+    total = max(1, sum(weights.values()))
+    last = [0.0]
+
+    def advance(name, n, size):
+        done[name] = min(n, size)
+        if n == size or time.monotonic() - last[0] > 0.12:
+            last[0] = time.monotonic()
+            progress(
+                min(90, 2 + int(88 * sum(done.values()) / total)),
+                prefix + name + f" · {n * 100 // max(1, size)}%",
+            )
+
+    return advance
+
+
+def _write_firmware(dl, pkg, saved, state, save, phase):
+    table, _ = dl.send(15, accepted=(0x80, 0xB1))
+    state["phase"] = phase
+    save()
+    if table == 0xB1:
+        dl.send(14, timeout=180)
+    for e in pkg.entries:
+        if e.kind == "CODE" and e.backup == 2:
+            dl.send(10, partition(e.target, 0))
+    for e in pkg.writes:
+        if e.target == "mbl":
+            continue
+        dl.write(e.target, pkg.payload(e))
+        state["lastWritten"] = e.name
+        save()
+    for e in pkg.protected:
+        dl.write(e.target, saved[e.name])
+    mbl = pkg.writes[-1]
+    dl.write(mbl.target, pkg.payload(mbl))
+
+
 def verify_runtime(resolve, imei, cancel, status):
     # Re-open after a boot-time disconnect, always resolving the same chip anew.
     # Never reset/reflash or repeat an activation to repair an identity read.
@@ -120,7 +200,12 @@ def verify_runtime(resolve, imei, cancel, status):
             if not (retry or transient_open(exc) or port_disconnected(exc)):
                 raise
             if time.monotonic() >= deadline:
-                raise OSError(f"ML307 启动核验超时；已完成的写入和授权记录保留：{exc}") from exc
+                hint = (
+                    "（模块仍停留在下载模式，请彻底拔掉 USB 断电 3 秒后重插完成核验）"
+                    if "/download" in str(exc)
+                    else ""
+                )
+                raise OSError(f"ML307 启动核验超时；已完成的写入和授权记录保留{hint}：{exc}") from exc
             status(f"等待 ML307 启动身份就绪 · {exc}")
             cancel.sleep(0.5)
             continue
@@ -204,21 +289,29 @@ def enter_download(resolve, imei, cancel, status):
     raise PortOpenTimeout(f"ML307 下载模式切换超时；未开始新的写入：{last_missing}")
 
 
-def finish_verification(board, prior, resolve):
+def finish_verification(board, prior, resolve, flow=None):
     """Finish a known write/activation without acquiring another activation."""
-    board.update(imei=prior["imei"], backup=prior["backup"], mlProgress=98,
-                 mlState="写入及官方激活已完成 · 等待启动身份核验")
+    initial = dict(imei=prior["imei"], backup=prior["backup"], mlProgress=98,
+                   mlState="写入及官方激活已完成 · 等待启动身份核验")
+    if flow:
+        initial["mlFlow"] = flow
+    board.update(**initial)
+    trace = []
     version = verify_runtime(resolve, prior["imei"], board.cancel,
-                             lambda text: board.update(mlState=text))
+                             _boot_status(board, trace, lambda text: board.update(mlState=text)))
+    trace.append("runtime")
     prior.update(phase="verified", versionAfter=version, verifiedAt=now())
     save_json(Path(prior["backup"]) / "session.json", prior)
     save_json(storage.ROOT / "ml-intents" / (prior["imei"] + ".json"), prior)
-    board.update(mlProgress=100, mlState="写入、激活与启动身份确认完成")
+    board.update(mlProgress=100, mlState="写入、激活与启动身份确认完成",
+                 mlBootTrace=" -> ".join(trace))
 
 
 def resume_activation(board, cfg, resolve, account, prepared, prior, already_download=False):
     cancel = board.cancel
+    pkg = cfg.package
     status = lambda text: board.update(mlState=text)
+    progress = lambda n, text: board.update(mlProgress=n, mlState=text)
     ledger = read_json(storage.ROOT / "activation" / (prior["uid"] + ".json"), {})
     if (
         prior.get("phase") not in ("activating", "awaiting-verification")
@@ -226,45 +319,71 @@ def resume_activation(board, cfg, resolve, account, prepared, prior, already_dow
         or ledger.get("session") != prior.get("backup")
         or ledger.get("project_id") != account.project
         or prior.get("mac") != board.mac
-        or prior.get("firmwareSha256") != cfg.package.digest
+        or prior.get("firmwareSha256") != pkg.digest
     ):
         raise OSError("原授权项目、设备或备份不匹配，未恢复激活")
     check_activation_context(ledger, prior["uid"], account.project)
-    original_backups(prior, cfg.package)
-    if ledger.get("stage") == "complete" and not already_download:
-        finish_verification(board, prior, resolve)
+    saved = original_backups(prior, pkg)
+    if ledger.get("stage") == "complete":
+        if already_download:
+            board.update(
+                imei=prior["imei"],
+                backup=prior["backup"],
+                mlProgress=98,
+                mlFlow="resume-verify-download-stuck",
+                mlState="写入和官方激活已完成 · 请彻底断电拔插后完成核验",
+            )
+            raise OSError(
+                "ML307 固件写入和官方激活均已完成，但模块仍停留在下载模式（无法仅靠软件复位退出）；"
+                "请彻底拔掉本板 USB 断电 3 秒后重插，重插后将自动完成启动核验（不重复写入、不重复消耗激活码）"
+            )
+        finish_verification(board, prior, resolve, flow="resume-verify")
         return
     # Confirm network readiness before switching a successfully written modem.
     account.choose_route(cancel, status)
     board.update(
         imei=prior["imei"],
         backup=prior["backup"],
-        mlProgress=92,
-        mlState="恢复同设备授权 · 保留已写固件和原备份",
+        mlProgress=2,
+        mlFlow="resume-activation",
+        mlState="恢复同设备授权 · 复用原备份完成写入并激活",
     )
     if not already_download:
         enter_download(resolve, prior["imei"], cancel, status)
+
+    def save_prior():
+        save_json(Path(prior["backup"]) / "session.json", prior)
+        save_json(storage.ROOT / "ml-intents" / (prior["imei"] + ".json"), prior)
+
+    advance = _write_progress(pkg, progress, prefix="恢复 ")
     with open_ready(lambda: resolve("download"), cancel, status,
                     target="ML307 下载口（恢复原设备授权）") as wire:
-        dl = Download(wire, cancel)
-        dl.bootstrap(cfg.package)  # RAM loaders only; no erase/partition writes.
+        dl = Download(wire, cancel, advance)
+        status("连接官方 ROM 下载器")
+        dl.bootstrap(pkg)
         _, raw = dl.send(18, struct.pack("<I", 0), accepted=(0x83,))
         check_uid(prior["uid"], raw.hex())
+        # ML307H does not reliably exit download mode after a RAM-loader-only
+        # reset. Rewrite verified original backups + firmware ending with MBL
+        # in this download session before activation so CMD 16 returns to
+        # runtime cleanly without requiring a manual power cycle.
+        _write_firmware(dl, pkg, saved, prior, save_prior, "recovering-writing")
+        prior["phase"] = "activating"
+        save_prior()
+        progress(92, "恢复写入完成 · 自动激活")
         try:
-            if ledger.get("stage") != "complete":
-                activate(
-                    dl,
-                    prior["uid"],
-                    Path(prior["backup"]),
-                    account,
-                    prepared,
-                    cancel,
-                    status,
-                )
+            activate(
+                dl,
+                prior["uid"],
+                Path(prior["backup"]),
+                account,
+                prepared,
+                cancel,
+                status,
+            )
             prior.update(phase="awaiting-verification")
-            save_json(Path(prior["backup"]) / "session.json", prior)
-            save_json(storage.ROOT / "ml-intents" / (prior["imei"] + ".json"), prior)
-            board.update(mlProgress=97, mlState="官方激活已确认 · 正在复位 ML307")
+            save_prior()
+            progress(97, "官方激活已确认 · 正在复位 ML307")
         except Exception:
             if not dl.broken and not cancel.event.is_set():
                 try:
@@ -272,10 +391,7 @@ def resume_activation(board, cfg, resolve, account, prepared, prior, already_dow
                 except OSError:
                     pass
             raise
-        def save_reset():
-            save_json(Path(prior["backup"]) / "session.json", prior)
-            save_json(storage.ROOT / "ml-intents" / (prior["imei"] + ".json"), prior)
-        reset_for_verification(dl, prior, save_reset, status)
+        reset_for_verification(dl, prior, save_prior, status)
         board.update(mlResetReceipt=prior["resetReceipt"], mlResetDetail=prior["resetDetail"])
     finish_verification(board, prior, resolve)
 
@@ -368,7 +484,7 @@ def run(board, cfg, resolve, account, prepared):
             ):
                 raise OSError("上次授权或写入结果待核对，未重复领取激活码")
             pending_context(board, cfg, prior, account.project)
-            finish_verification(board, prior, resolve)
+            finish_verification(board, prior, resolve, flow="resume-verify")
             return
         if prior and prior.get("phase") != "verified" and not no_flash_written(prior):
             raise OSError(
@@ -401,7 +517,7 @@ def run(board, cfg, resolve, account, prepared):
     # Preflight activation ledger before erasing any firmware; ambiguous requests cannot be replayed.
     if prior and prior.get("uid"):
         ledger = read_json(storage.ROOT / "activation" / (prior["uid"] + ".json"), {})
-        if ledger and ledger.get("stage") != "complete":
+        if not _allowed_existing_ledger(ledger, recovery, prior.get("backup", ""), account.project):
             raise OSError("上次激活请求结果未知，请先核对官方记录，未开始新写入")
     if recovery:
         state = dict(prior)
@@ -425,7 +541,7 @@ def run(board, cfg, resolve, account, prepared):
         }
         if prior:
             state["previousBackup"] = prior.get("backup", "")
-    board.update(backup=str(backup))
+    board.update(backup=str(backup), mlFlow="recovery" if recovery else "fresh")
     intent = storage.ROOT / "ml-intents" / (imei + ".json")
 
     def save():
@@ -438,24 +554,7 @@ def run(board, cfg, resolve, account, prepared):
         save()
     if not already_download:
         enter_download(resolve, imei, cancel, status)
-    done = {}
-    weights = {e.name: e.size for e in pkg.loaders}
-    for e in pkg.protected:
-        weights["备份 " + e.name] = e.capacity
-        weights["写入 " + e.target] = e.capacity
-    for e in pkg.writes:
-        weights["写入 " + e.target] = e.size
-    total = max(1, sum(weights.values()))
-    last = [0.0]
-
-    def advance(name, n, size):
-        done[name] = min(n, size)
-        if n == size or time.monotonic() - last[0] > 0.12:
-            last[0] = time.monotonic()
-            progress(
-                min(90, 2 + int(88 * sum(done.values()) / total)),
-                ("恢复 " if recovery else "") + name + f" · {n * 100 // max(1, size)}%",
-            )
+    advance = _write_progress(pkg, progress, prefix="恢复 " if recovery else "")
 
     with open_ready(lambda: resolve("download"), cancel, status,
                     target="ML307 下载口（写入前）") as wire:
@@ -493,26 +592,10 @@ def run(board, cfg, resolve, account, prepared):
             state, pkg
         )  # Read back every saved original byte before writes.
         ledger = read_json(storage.ROOT / "activation" / (uid + ".json"), {})
-        if ledger and ledger.get("stage") != "complete":
+        if not _allowed_existing_ledger(ledger, recovery, backup, account.project):
             raise OSError("芯片上次激活结果未知，未写入新固件")
-        table, _ = dl.send(15, accepted=(0x80, 0xB1))
-        state["phase"] = "recovering-writing" if recovery else "writing"
-        save()
-        if table == 0xB1:
-            dl.send(14, timeout=180)
-        for e in pkg.entries:
-            if e.kind == "CODE" and e.backup == 2:
-                dl.send(10, partition(e.target, 0))
-        for e in pkg.writes:
-            if e.target == "mbl":
-                continue
-            dl.write(e.target, pkg.payload(e))
-            state["lastWritten"] = e.name
-            save()
-        for e in pkg.protected:
-            dl.write(e.target, saved[e.name])
-        mbl = pkg.writes[-1]
-        dl.write(mbl.target, pkg.payload(mbl))
+        _write_firmware(dl, pkg, saved, state, save,
+                        "recovering-writing" if recovery else "writing")
         state["phase"] = "activating"
         save()
         progress(92, "写入完成 · 自动激活")
@@ -531,8 +614,12 @@ def run(board, cfg, resolve, account, prepared):
         reset_for_verification(dl, state, save, status)
         board.update(mlResetReceipt=state["resetReceipt"], mlResetDetail=state["resetDetail"])
     progress(98, "已激活 · 等待启动身份核验")
-    state["versionAfter"] = verify_runtime(resolve, imei, cancel, status)
+    trace = []
+    state["versionAfter"] = verify_runtime(resolve, imei, cancel,
+                                           _boot_status(board, trace, status))
+    trace.append("runtime")
     state["phase"] = "verified"
     state["verifiedAt"] = now()
     save()
-    progress(100, "写入、原始数据、自动激活与重启身份通过")
+    board.update(mlProgress=100, mlState="写入、原始数据、自动激活与重启身份通过",
+                 mlBootTrace=" -> ".join(trace))

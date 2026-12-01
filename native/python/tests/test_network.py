@@ -283,7 +283,7 @@ def test_activation_can_resume_but_incomplete_context_stays_blocked(
 @pytest.mark.parametrize("wrong_uid", [False, True])
 @pytest.mark.parametrize("stage", ["key-requesting", "device-writing", "third-party-requesting", "third-party-writing", "reporting"])
 @pytest.mark.parametrize("already_download", [False, True])
-def test_activation_only_recovery_never_rewrites_firmware(
+def test_activation_recovery_restores_verified_backups_and_mbl_before_reset(
     tmp_path, monkeypatch, wrong_uid, stage, already_download
 ):
     from ringhi import modem
@@ -320,14 +320,21 @@ def test_activation_only_recovery_never_rewrites_firmware(
         def bootstrap(self, pkg):
             operations.append("ram-loader")
 
-        def send(self, *a, **kw):
-            return (0x83, bytes.fromhex(("bb" if wrong_uid else "aa") * 16))
+        def send(self, cmd, *a, **kw):
+            if cmd == 18:
+                return (0x83, bytes.fromhex(("bb" if wrong_uid else "aa") * 16))
+            if cmd == 15:
+                operations.append("check-table")
+                return (0x80, b"")
+            operations.append(f"cmd-{cmd}")
+            return (0x80, b"")
 
         def reset(self):
             operations.append("reset")
+            return True
 
-        def write(self, *a):
-            pytest.fail("recovery must never rewrite firmware")
+        def write(self, target, data):
+            operations.append(f"write:{target}")
 
     class Wire:
         def __enter__(self):
@@ -338,7 +345,9 @@ def test_activation_only_recovery_never_rewrites_firmware(
 
     monkeypatch.setattr(modem, "Download", Device)
     monkeypatch.setattr(
-        modem, "original_backups", lambda *a: operations.append("verify-backups")
+        modem,
+        "original_backups",
+        lambda *a: operations.append("verify-backups") or {"factory": b"ORIG"},
     )
     monkeypatch.setattr(
         modem, "enter_download", lambda *a: operations.append("enter-download")
@@ -349,18 +358,34 @@ def test_activation_only_recovery_never_rewrites_firmware(
     board = SimpleNamespace(
         mac=prior["mac"], cancel=Cancel(), update=lambda **kwargs: None
     )
-    cfg = SimpleNamespace(package=SimpleNamespace(digest="pkg"))
+    ap = SimpleNamespace(name="ap", target="ap", kind="CODE", backup=0, size=4)
+    factory = SimpleNamespace(name="factory", target="factory", kind="CODE", backup=1, capacity=4)
+    mbl = SimpleNamespace(name="mbl", target="mbl", kind="CODE", backup=0, size=4)
+    pkg = SimpleNamespace(
+        digest="pkg",
+        loaders=[],
+        entries=[ap, factory, mbl],
+        writes=[ap, mbl],
+        protected=[factory],
+        payload=lambda e: e.name.encode("ascii"),
+    )
+    cfg = SimpleNamespace(package=pkg)
     account = SimpleNamespace(project=188, choose_route=lambda *a: None)
     if wrong_uid:
         with pytest.raises(OSError, match="UID"):
             modem.resume_activation(board, cfg, None, account, None, prior, already_download=already_download)
         assert "activate" not in operations
+        assert not any(op.startswith("write:") for op in operations)
     else:
         modem.resume_activation(board, cfg, None, account, None, prior, already_download=already_download)
         assert operations == [
             "verify-backups",
             *([] if already_download else ["enter-download"]),
             "ram-loader",
+            "check-table",
+            "write:ap",
+            "write:factory",
+            "write:mbl",
             "activate",
             "reset",
         ]

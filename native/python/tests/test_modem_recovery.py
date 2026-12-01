@@ -153,8 +153,13 @@ def recovery(tmp_path,monkeypatch):
     updates=[]
     ledger=dict(uid=prior['uid'],session=prior['backup'],stage='complete',project_id=188)
     storage.save_json(tmp_path/'activation'/(prior['uid']+'.json'),ledger)
-    monkeypatch.setattr(modem,'original_backups',lambda *a:None)
-    cfg=NS(package=NS(digest='pkg'));account=NS(project=188)
+    monkeypatch.setattr(modem,'original_backups',lambda *a:{'factory':b'ORIG'})
+    ap=NS(name='ap',target='ap',kind='CODE',backup=0,size=4)
+    factory=NS(name='factory',target='factory',kind='CODE',backup=1,capacity=4)
+    mbl=NS(name='mbl',target='mbl',kind='CODE',backup=0,size=4)
+    pkg=NS(digest='pkg',loaders=[],entries=[ap,factory,mbl],writes=[ap,mbl],
+           protected=[factory],payload=lambda e:e.name.encode('ascii'))
+    cfg=NS(package=pkg);account=NS(project=188)
     return prior,board,cfg,account,updates
 
 
@@ -206,22 +211,26 @@ def test_recovery_reset_failure_keeps_primary_error_or_completed_phase(recovery,
     prior,board,cfg,account,updates=recovery
     path=storage.ROOT/'activation'/(prior['uid']+'.json')
     if not complete:storage.save_json(path,storage.read_json(path)|{'stage':'key-requesting'})
-    account.choose_route=lambda *a:None
-    monkeypatch.setattr(modem,'open_ready',lambda *a,**kw:nullcontext(object()))
+    account.choose_route=lambda *a:pytest.fail('completed download-stuck must not touch network') if complete else None
+    monkeypatch.setattr(modem,'open_ready',lambda *a,**kw:pytest.fail('must not open download port when already complete') if complete else nullcontext(object()))
     class D:
         broken=False
+        reset_detail=''
         def __init__(self,*a):pass
         def bootstrap(self,*a):pass
-        def send(self,*a,**kw):return 0x83,bytes.fromhex(prior['uid'])
+        def send(self,cmd,*a,**kw):
+            if cmd==18:return 0x83,bytes.fromhex(prior['uid'])
+            return 0x80,b''
+        def write(self,*a):pass
         def reset(self):raise OSError('reset failed')
     monkeypatch.setattr(modem,'Download',D)
     def activate(*a):raise OSError('activation primary failure')
     monkeypatch.setattr(modem,'activate',activate)
-    with pytest.raises(OSError,match='reset failed' if complete else 'activation primary failure'):
+    with pytest.raises(OSError,match='彻底拔掉.*断电' if complete else 'activation primary failure'):
         modem.resume_activation(board,cfg,None,account,None,prior,already_download=True)
     if complete:
-        assert storage.read_json(storage.ROOT/'ml-intents'/(prior['imei']+'.json'))['phase']=='awaiting-verification'
         assert storage.read_json(path)['stage']=='complete'
+        assert any(u.get('mlFlow')=='resume-verify-download-stuck' and u.get('mlProgress')==98 for u in updates)
     else:assert storage.read_json(path)['stage']=='key-requesting'
 
 
@@ -393,3 +402,59 @@ def test_four_parallel_resets_keep_independent_outcomes():
     with ThreadPoolExecutor(max_workers=4) as pool:results=list(pool.map(run,range(4)))
     assert [r[0] for r in results]==[True,False,True,False]
     assert all(bool(detail)==(i%2==1) for i,(_,detail) in enumerate(results))
+
+
+def test_windows_error_22_transient_open_and_disconnect(clock):
+    assert wire.port_disconnected(factory_driver_error(22))
+    assert wire.transient_open(factory_driver_error(22))
+    attempts=[]
+    def opener(path, cancel):
+        attempts.append(path)
+        if len(attempts)<3:raise factory_driver_error(22)
+        return 'ok'
+    assert wire.open_ready(lambda:NS(path='COM31'),Cancel(),opener=opener)=='ok'
+    assert len(attempts)==3
+
+
+def test_stuck_download_boot_timeout_records_trace_and_power_cycle_hint(recovery,clock,monkeypatch):
+    prior,board,cfg,account,updates=recovery
+    def resolve(mode):
+        raise ports.NotReady('需要 runtime 端口，当前同芯片端口：COM31/download')
+    with pytest.raises(OSError,match='启动核验超时.*断电拔插.*COM31/download'):
+        modem.finish_verification(board,prior,resolve,flow='resume-verify')
+    assert any(u.get('mlBootTrace')=='download' for u in updates)
+
+
+def test_interrupted_resume_write_recovers_with_retryable_ledger(recovery,monkeypatch):
+    prior,board,cfg,account,updates=recovery
+    prior['phase']='recovering-writing'
+    intent=storage.ROOT/'ml-intents'/(prior['imei']+'.json')
+    storage.save_json(intent,prior)
+    ledger_path=storage.ROOT/'activation'/(prior['uid']+'.json')
+    storage.save_json(ledger_path,dict(uid=prior['uid'],session=prior['backup'],
+                                       stage='key-requesting',project_id=188))
+    ops=[]
+    class D:
+        broken=False
+        reset_detail=''
+        def __init__(self,*a):pass
+        def bootstrap(self,pkg):ops.append('bootstrap')
+        def send(self,cmd,*a,**kw):
+            if cmd==18:return 0x83,bytes.fromhex(prior['uid'])
+            if cmd==15:ops.append('check-table');return 0x80,b''
+            return 0x80,b''
+        def write(self,target,data):ops.append(f'write:{target}')
+        def reset(self):ops.append('reset');return True
+    monkeypatch.setattr(modem,'Download',D)
+    monkeypatch.setattr(modem,'open_ready',lambda *a,**kw:nullcontext(object()))
+    monkeypatch.setattr(modem,'activate',lambda *a:ops.append('activate'))
+    monkeypatch.setattr(modem,'verify_runtime',lambda *a:'RingHi-v26')
+    def resolve(mode):
+        if mode=='runtime':raise ports.NotReady('download only')
+        return NS(path='COM31')
+    cfg.backup=storage.ROOT/'backups'
+    board.id='task-next';board.hub='hub'
+    modem.run(board,cfg,resolve,account,None)
+    assert ops==['bootstrap','check-table','write:ap','write:factory','write:mbl','activate','reset']
+    assert storage.read_json(intent)['phase']=='verified'
+    assert any(u.get('mlFlow')=='recovery' for u in updates)

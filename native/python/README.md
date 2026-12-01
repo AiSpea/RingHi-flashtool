@@ -1,7 +1,14 @@
-# RingHi Windows 原生工作台 0.5.16
+# RingHi Windows 原生工作台 0.5.17
 
 Python + PySide6 / Qt Widgets 完整实现。无浏览器内核，不调用 C# 程序或 DLL。
 ESP32 使用校验 SHA-256 的乐鑫官方 esptool 5.6.0；ML307 下载、备份、授权、串口拓扑和调度由 Python 实现。
+
+## 0.5.17 ML307 补激活复位修复与启动核验诊断
+
+- 修复 `resume_activation` 补激活恢复时仅加载 RAM Loader 后调用 `CMD 16` 复位导致 ML307H 滞留下载口（`PID_1000` / `COMxx/download`）且 60 秒启动核验超时的问题：待补激活任务进入下载模式并校验 UID 后，复用已校验的原设备专属备份（calibration / factory / factory_bak）与同版本固件按完整写入序列（含最后写入 MBL）完成写入后再激活并复位，确保模块正常退回运行 AT 口；不重复消耗激活码。
+- 当固件写入与官方激活均已确认完成（`stage == "complete"`）但模块仍停留在下载口时，不再重复执行无效的 RAM-only 复位或干等 60 秒，立即给出断电拔插 3 秒后重插完成核验的明确提示。
+- 串口打开及模式切换断开判定补齐 Windows 驱动错误码 22（`ClearCommError / ERROR_BAD_COMMAND`）及 31/995；Flash 写入与激活命令传输中断仍严格失败，不自动重放。
+- 任务详情记录 `mlFlow`（`fresh` / `recovery` / `resume-activation` / `resume-verify`）及启动等待期间的端口状态轨迹 `mlBootTrace`，便于现场快速区分首次写入与恢复路径。
 
 ## 0.5.16 ESP32 写入后的校验恢复
 
@@ -40,7 +47,7 @@ ESP32 使用校验 SHA-256 的乐鑫官方 esptool 5.6.0；ML307 下载、备份
 
 ## 安装与在线更新
 
-- 分发 `RingHi-Setup-0.5.16-win-x64.exe`，安装到当前用户的固定目录，生成 RingHi 快捷方式；同一安装标识原位升级。
+- 分发 `RingHi-Setup-0.5.17-win-x64.exe`，安装到当前用户的固定目录，生成 RingHi 快捷方式；同一安装标识原位升级。
 - 首页左下角自动检查更新。空闲时点击更新，下载并验证 SHA-256，保存 CSV 和配置后退出安装，完成后自动打开，无需重启电脑。
 - 接收或执行烧录时不能更新；下载期间锁定新批次，失败恢复操作。安装器不强制终止烧录进程。
 - 数据继续保存在原用户目录，卸载不删除账号、CSV 和备份。更新助手启动失败时应用保持打开。

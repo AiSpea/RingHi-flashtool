@@ -64,7 +64,7 @@ def windows_error(e):
 def port_disconnected(e):
     # Expected only while rebooting or reopening an identity-read connection.
     # Never use this to replay Flash writes or activation requests.
-    return windows_error(e) in (6, 31, 995, 1167)
+    return windows_error(e) in (6, 22, 31, 995, 1167)
 
 
 def transient_open(e):
@@ -72,7 +72,7 @@ def transient_open(e):
         return True
     if isinstance(e, Ambiguous):
         return False
-    return windows_error(e) in (2, 3, 5, 21, 32, 1167) or (
+    return windows_error(e) in (2, 3, 5, 21, 22, 31, 32, 995, 1167) or (
         isinstance(e, serial.SerialException) and getattr(e, "errno", None) == 13
     )
 
